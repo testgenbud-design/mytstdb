@@ -203,25 +203,31 @@
       if(!/^(?:[1-9]|1[0-2])$/.test(classNumber))return setStatus('questionDownloadStatus','Choose one valid Class in Private operations access before downloading the Question Bank dataset.',true);
       const button=$('downloadDatabaseClassQuestionBank'),original=button.textContent;button.disabled=true;button.textContent='Preparing database dataset…';
       try{
-        const data=new FormData();data.append('boardCode','CBSE');data.append('classNumber',classNumber);
-        const result=await formRequest(URLS.questionBankExport,data);
-        if(result.outcome!=='DATABASE_CLASS_SUBJECT_QUESTION_BANK_EXPORT_READY')throw new Error(result.reason||'The Class Question Bank dataset export was not accepted.');
-        const subjects=Array.isArray(result.subjects)?result.subjects:[];
+        const pageSize=150,allItems=[];let page=1,totalPages=1,totalCount=0,governedMatchCount=0,legacyOrUnmappedCount=0,subjectGroupCount=0;
+        do{
+          setStatus('questionDownloadStatus',totalCount?`Loading Question Bank page ${page} of ${totalPages}… ${allItems.length.toLocaleString()} row(s) received.`:`Loading Question Bank page ${page}…`);
+          const data=new FormData();data.append('boardCode','CBSE');data.append('classNumber',classNumber);data.append('page',String(page));data.append('pageSize',String(pageSize));
+          const result=await formRequest(URLS.questionBankExport,data);
+          if(result.outcome!=='PAGED_DATABASE_CLASS_SUBJECT_QUESTION_BANK_EXPORT_READY')throw new Error(result.reason||'The Class Question Bank dataset export was not accepted.');
+          if(page===1){totalCount=Number(result.totalQuestionCount??0);totalPages=Math.max(1,Number(result.totalPageCount??1));governedMatchCount=Number(result.governedMatchCount??0);legacyOrUnmappedCount=Number(result.legacyOrUnmappedCount??0);subjectGroupCount=Number(result.subjectGroupCount??0);}
+          const items=Array.isArray(result.items)?result.items:[];allItems.push(...items);
+          if(page<totalPages&&!items.length)throw new Error(`The export stopped unexpectedly at page ${page} of ${totalPages}; no workbook was created.`);
+          page+=1;
+        }while(page<=totalPages);
+        const groups=new Map();
+        allItems.forEach(item=>{const key=clean(item.subjectGroupKey)||'UNSPECIFIED_SUBJECT';const group=groups.get(key)||{key,subjectCode:clean(item.storedSubjectCode||item.subjectCode),subjectName:clean(item.storedSubjectName||item.subject),items:[],governed:0,unmapped:0};group.items.push(item);if(clean(item.governanceStatus)==='EXACT_ACTIVE_GOVERNED_CONTEXT')group.governed+=1;else group.unmapped+=1;groups.set(key,group);});
+        if(allItems.length!==totalCount)throw new Error(`The export received ${allItems.length.toLocaleString()} of ${totalCount.toLocaleString()} expected row(s); no workbook was created.`);
         if(!window.XLSX)throw new Error('The XLSX exporter did not load.');
         const book=window.XLSX.utils.book_new(),usedSheetNames=new Set(),receiptRows=[];
-        subjects.forEach(subject=>{
-          const sheetName=uniqueWorksheetName([subject.subjectCode||'Uncoded',subject.storedSubjectNames].filter(Boolean).join(' · ')||subject.subjectGroupKey,usedSheetNames);
-          const items=Array.isArray(subject.items)?subject.items:[];
-          simpleSheet(book,sheetName,items);
-          receiptRows.push({Sheet:sheetName,'Stored subject code':subject.subjectCode||'','Stored subject name(s)':subject.storedSubjectNames||'','Question rows':Number(subject.questionCount??items.length),'Exact governed matches':Number(subject.governedMatchCount??0),'Legacy or unmapped rows':Number(subject.legacyOrUnmappedCount??0)});
+        [...groups.values()].sort((a,b)=>`${a.subjectCode}|${a.subjectName}|${a.key}`.localeCompare(`${b.subjectCode}|${b.subjectName}|${b.key}`)).forEach(group=>{
+          const sheetName=uniqueWorksheetName([group.subjectCode||'Uncoded',group.subjectName].filter(Boolean).join(' · ')||group.key,usedSheetNames);
+          simpleSheet(book,sheetName,group.items);
+          receiptRows.push({Sheet:sheetName,'Stored subject code':group.subjectCode||'','Stored subject name':group.subjectName||'','Question rows':group.items.length,'Exact governed matches':group.governed,'Legacy or unmapped rows':group.unmapped});
         });
-        if(!subjects.length)simpleSheet(book,'No Class data',[{Notice:`No Question Bank records are currently stored for CBSE Class ${classNumber}.`}]);
-        simpleSheet(book,'Export receipt',[{
-          'Export policy':result.exportPolicy||'ALL_CURRENT_DATABASE_QUESTION_ROWS_FOR_ONE_CLASS_GROUPED_BY_STORED_SUBJECT',
-          Board:'CBSE',Class:classNumber,'Subject sheets':Number(result.subjectCount??subjects.length),'Question count':Number(result.questionCount??0),'Exact governed matches':Number(result.governedMatchCount??0),'Legacy or unmapped rows':Number(result.legacyOrUnmappedCount??0),'Generated at':result.generatedAt||new Date().toISOString()
-        },...receiptRows]);
+        if(!groups.size)simpleSheet(book,'No Class data',[{Notice:`No Question Bank records are currently stored for CBSE Class ${classNumber}.`}]);
+        simpleSheet(book,'Export receipt',[{'Export policy':'ALL_CURRENT_DATABASE_QUESTION_ROWS_FOR_ONE_CLASS_GROUPED_BY_STORED_SUBJECT_PAGED',Board:'CBSE',Class:classNumber,'Subject sheets':groups.size||subjectGroupCount,'Question count':totalCount,'Exact governed matches':governedMatchCount,'Legacy or unmapped rows':legacyOrUnmappedCount,'Pages loaded':totalPages,'Generated at':new Date().toISOString()},...receiptRows]);
         window.XLSX.writeFile(book,`mytst-question-bank-database-class-${classNumber}-all-subjects-${new Date().toISOString().replace(/[:.]/g,'-')}.xlsx`);
-        setStatus('questionDownloadStatus',`Downloaded ${Number(result.questionCount??0).toLocaleString()} stored Class ${classNumber} Question Bank row(s) across ${Number(result.subjectCount??subjects.length).toLocaleString()} subject sheet(s). ${Number(result.legacyOrUnmappedCount??0).toLocaleString()} row(s) are flagged legacy or unmapped for checking.`);
+        setStatus('questionDownloadStatus',`Downloaded ${totalCount.toLocaleString()} stored Class ${classNumber} Question Bank row(s) across ${(groups.size||subjectGroupCount).toLocaleString()} subject sheet(s). ${legacyOrUnmappedCount.toLocaleString()} row(s) are flagged legacy or unmapped for checking.`);
       }catch(e){setStatus('questionDownloadStatus',String(e.message||e),true);}finally{button.disabled=false;button.textContent=original;}
     }
     $('downloadDatabaseClassQuestionBank').addEventListener('click',downloadDatabaseClassQuestionBank);
@@ -248,5 +254,5 @@
     switchCatalogueTool('validate');switchUploadKind('question_bank');refreshSelectors();
   })();
   </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a61b041f9d56c8d9',t:'MTc5NTg4NjE0MQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a61b041f9d56c8d9',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a61b26189ee95795',t:'MTc5NTg4NzUzMg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a61b26189ee95795',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
